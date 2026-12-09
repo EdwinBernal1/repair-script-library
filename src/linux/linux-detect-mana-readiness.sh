@@ -53,6 +53,7 @@
 DEVICE_OVERRIDE="${1:-}"
 TIMESTAMP=$(date +%Y%m%d%H%M%S)
 STATUS=$STATUS_SUCCESS
+CLEANUP_FAILED=""
 
 # The run driver executes this script under `bash -e`, so every command that may legitimately return
 # non-zero is guarded; an unguarded failure would abort the run before the evidence is written.
@@ -77,6 +78,10 @@ cleanup() {
     release_boot_mount
     release_mount
     rmdir "$MOUNT_POINT" 2>/dev/null || true
+    if [ -n "$CLEANUP_FAILED" ]; then
+        Log-Error "Temporary snapshot resources could not be removed from this repair VM. Remove them before attaching the disk elsewhere: $CLEANUP_FAILED"
+        STATUS=$STATUS_ERROR
+    fi
 }
 
 trap cleanup EXIT
@@ -113,16 +118,29 @@ restore_device_write_state() {
 }
 
 close_snapshot() {
+    local _attempt
     if [ -n "$SNAPSHOT_DEVICE" ]; then
-        dmsetup remove "$SNAPSHOT_NAME" 2>/dev/null || dmsetup remove --retry "$SNAPSHOT_NAME" 2>/dev/null || true
+        # After a lazy unmount the filesystem can hold the snapshot open for a moment, so removal is retried; a
+        # snapshot that never goes away is reported instead of being silently left on the repair VM.
+        for _attempt in 1 2 3 4 5 6 7 8 9 10; do
+            dmsetup remove "$SNAPSHOT_NAME" 2>/dev/null && break
+            udevadm settle 2>/dev/null || true
+            sleep 1
+        done
+        if dmsetup info "$SNAPSHOT_NAME" >/dev/null 2>&1; then
+            # The loop device and copy-on-write file still back the snapshot, so they are kept and reported too.
+            CLEANUP_FAILED="${CLEANUP_FAILED}dmsetup remove $SNAPSHOT_NAME; losetup -d $COW_LOOP; rm -f $COW_FILE; "
+            SNAPSHOT_DEVICE=""; COW_LOOP=""; COW_FILE=""
+            return 0
+        fi
         SNAPSHOT_DEVICE=""
     fi
     if [ -n "$COW_LOOP" ]; then
-        losetup -d "$COW_LOOP" 2>/dev/null || true
+        losetup -d "$COW_LOOP" 2>/dev/null || CLEANUP_FAILED="${CLEANUP_FAILED}losetup -d $COW_LOOP; "
         COW_LOOP=""
     fi
     if [ -n "$COW_FILE" ]; then
-        rm -f "$COW_FILE" 2>/dev/null || true
+        rm -f "$COW_FILE" 2>/dev/null || CLEANUP_FAILED="${CLEANUP_FAILED}rm -f $COW_FILE; "
         COW_FILE=""
     fi
 }

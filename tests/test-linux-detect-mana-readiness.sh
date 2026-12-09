@@ -794,6 +794,27 @@ for variant in unset custom dynamic; do
     esac
 done
 
+# A snapshot that stays busy after unmounting (seen when the repair VM is under load) must not be left behind silently:
+# the verdict is still reported, the run fails, and the exact cleanup commands are logged.
+L=$(new_image snapshot-stuck ext4); R="$WORK/snapshot-stuck.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+umount "$R"; sync
+REAL_DMSETUP=$(command -v dmsetup)
+STUCK_BIN="$WORK/stuck-dmsetup"; mkdir -p "$STUCK_BIN"
+printf '#!/bin/sh\n[ "$1" = remove ] && exit 1\nexec %s "$@"\n' "$REAL_DMSETUP" > "$STUCK_BIN/dmsetup"; chmod +x "$STUCK_BIN/dmsetup"
+out=$(PATH="$STUCK_BIN:$PATH" bash -e "$DETECTOR" "$L" 2>&1); status=$?
+stuck=$("$REAL_DMSETUP" ls 2>/dev/null | awk '/^mana-detect-/{print $1}')
+reason=""
+[ "$status" -ne 0 ] || reason="$reason exit=0"
+printf '%s' "$out" | grep -q '"verdict":"READY"' || reason="$reason no-verdict"
+printf '%s' "$out" | grep -q 'could not be removed from this repair VM' || reason="$reason no-cleanup-error"
+[ -n "$stuck" ] && printf '%s' "$out" | grep -qF "dmsetup remove $stuck" || reason="$reason no-remove-command"
+for d in $stuck; do "$REAL_DMSETUP" remove "$d"; done
+losetup -a | awk -F: '/mana-detect-cow-/{print $1}' | xargs -r -n1 losetup -d
+rm -f /tmp/mana-detect-cow-*
+losetup -d "$L"
+if [ -z "$reason" ]; then echo "PASS snapshot-stuck"; pass=$((pass + 1)); else echo "FAIL snapshot-stuck:$reason"; printf '%s\n' "$out" | tail -n 6 | sed 's/^/     /'; fail=$((fail + 1)); fi
+
 rm -rf "$WORK"
 echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
